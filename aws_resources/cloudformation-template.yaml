@@ -1,0 +1,270 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CloudFormation template for Reddit Data Pipeline - S3, Glue ETL Job, and Glue Crawler'
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: reddit-data-pipeline
+    Description: Name of the project used for resource naming
+  
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+    Description: Environment name
+
+Resources:
+  # S3 Bucket for storing Reddit data
+  RedditDataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-${Environment}-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldRawFiles
+            Status: Enabled
+            Prefix: raw/
+            ExpirationInDays: 90
+          - Id: TransitionProcessedFiles
+            Status: Enabled
+            Prefix: processed/
+            Transitions:
+              - TransitionInDays: 30
+                StorageClass: STANDARD_IA
+              - TransitionInDays: 90
+                StorageClass: GLACIER
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # IAM Role for Glue Jobs and Crawler
+  GlueServiceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-glue-service-role-${Environment}'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - glue.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSGlueServiceRole
+      Policies:
+        - PolicyName: S3AccessPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 's3:GetObject'
+                  - 's3:PutObject'
+                  - 's3:DeleteObject'
+                  - 's3:ListBucket'
+                Resource:
+                  - !GetAtt RedditDataBucket.Arn
+                  - !Sub '${RedditDataBucket.Arn}/*'
+        - PolicyName: CloudWatchLogsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 'logs:CreateLogGroup'
+                  - 'logs:CreateLogStream'
+                  - 'logs:PutLogEvents'
+                Resource: 'arn:aws:logs:*:*:/aws-glue/*'
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Glue Database for Reddit Data
+  RedditGlueDatabase:
+    Type: AWS::Glue::Database
+    Properties:
+      CatalogId: !Ref AWS::AccountId
+      DatabaseInput:
+        Name: !Sub '${ProjectName}_${Environment}_db'
+        Description: 'Database for Reddit data pipeline'
+        Parameters:
+          creator: cloudformation
+          project: !Ref ProjectName
+
+  # Glue ETL Job Script Bucket Location
+  GlueScriptBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${ProjectName}-glue-scripts-${Environment}-${AWS::AccountId}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      Tags:
+        - Key: Project
+          Value: !Ref ProjectName
+        - Key: Environment
+          Value: !Ref Environment
+
+  # Glue ETL Job for transforming Reddit data
+  RedditETLJob:
+    Type: AWS::Glue::Job
+    Properties:
+      Name: !Sub '${ProjectName}-etl-job-${Environment}'
+      Description: 'ETL job to transform Reddit data from raw to processed folder'
+      Role: !GetAtt GlueServiceRole.Arn
+      Command:
+        Name: glueetl
+        ScriptLocation: !Sub 's3://${GlueScriptBucket}/scripts/reddit_transformation.py'
+        PythonVersion: '3'
+      DefaultArguments:
+        '--job-language': 'python'
+        '--job-bookmark-option': 'job-bookmark-enable'
+        '--enable-metrics': 'true'
+        '--enable-continuous-cloudwatch-log': 'true'
+        '--enable-spark-ui': 'true'
+        '--spark-event-logs-path': !Sub 's3://${GlueScriptBucket}/spark-logs/'
+        '--TempDir': !Sub 's3://${GlueScriptBucket}/temp/'
+        '--SOURCE_S3_PATH': !Sub 's3://${RedditDataBucket}/raw/'
+        '--TARGET_S3_PATH': !Sub 's3://${RedditDataBucket}/processed/'
+        '--DATABASE_NAME': !Ref RedditGlueDatabase
+      ExecutionProperty:
+        MaxConcurrentRuns: 2
+      MaxRetries: 1
+      Timeout: 60
+      GlueVersion: '4.0'
+      NumberOfWorkers: 2
+      WorkerType: G.1X
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+
+  # Glue Crawler for processed data
+  RedditDataCrawler:
+    Type: AWS::Glue::Crawler
+    Properties:
+      Name: !Sub '${ProjectName}-crawler-${Environment}'
+      Description: 'Crawler to catalog processed Reddit data'
+      Role: !GetAtt GlueServiceRole.Arn
+      DatabaseName: !Ref RedditGlueDatabase
+      Targets:
+        S3Targets:
+          - Path: !Sub 's3://${RedditDataBucket}/processed/'
+            Exclusions:
+              - '**.tmp'
+              - '**_$folder$'
+      SchemaChangePolicy:
+        UpdateBehavior: UPDATE_IN_DATABASE
+        DeleteBehavior: LOG
+      Schedule:
+        ScheduleExpression: 'cron(0 2 * * ? *)'  # Run daily at 2 AM UTC
+      Configuration: |
+        {
+          "Version": 1.0,
+          "CrawlerOutput": {
+            "Partitions": {
+              "AddOrUpdateBehavior": "InheritFromTable"
+            }
+          },
+          "Grouping": {
+            "TableGroupingPolicy": "CombineCompatibleSchemas"
+          }
+        }
+      RecrawlPolicy:
+        RecrawlBehavior: CRAWL_EVERYTHING
+      Tags:
+        Project: !Ref ProjectName
+        Environment: !Ref Environment
+
+  # CloudWatch Log Group for Glue Job
+  GlueJobLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws-glue/jobs/${ProjectName}-etl-job-${Environment}'
+      RetentionInDays: 30
+
+  # CloudWatch Log Group for Glue Crawler
+  GlueCrawlerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws-glue/crawlers/${ProjectName}-crawler-${Environment}'
+      RetentionInDays: 30
+
+Outputs:
+  S3BucketName:
+    Description: Name of the S3 bucket for Reddit data
+    Value: !Ref RedditDataBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-BucketName'
+
+  S3BucketArn:
+    Description: ARN of the S3 bucket
+    Value: !GetAtt RedditDataBucket.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-BucketArn'
+
+  RawDataPath:
+    Description: S3 path for raw data
+    Value: !Sub 's3://${RedditDataBucket}/raw/'
+    Export:
+      Name: !Sub '${AWS::StackName}-RawDataPath'
+
+  ProcessedDataPath:
+    Description: S3 path for processed data
+    Value: !Sub 's3://${RedditDataBucket}/processed/'
+    Export:
+      Name: !Sub '${AWS::StackName}-ProcessedDataPath'
+
+  GlueServiceRoleArn:
+    Description: ARN of the Glue service role
+    Value: !GetAtt GlueServiceRole.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-GlueRoleArn'
+
+  GlueDatabaseName:
+    Description: Name of the Glue database
+    Value: !Ref RedditGlueDatabase
+    Export:
+      Name: !Sub '${AWS::StackName}-DatabaseName'
+
+  GlueETLJobName:
+    Description: Name of the Glue ETL job
+    Value: !Ref RedditETLJob
+    Export:
+      Name: !Sub '${AWS::StackName}-ETLJobName'
+
+  GlueCrawlerName:
+    Description: Name of the Glue crawler
+    Value: !Ref RedditDataCrawler
+    Export:
+      Name: !Sub '${AWS::StackName}-CrawlerName'
+
+  GlueScriptBucketName:
+    Description: Name of the S3 bucket for Glue scripts
+    Value: !Ref GlueScriptBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-ScriptBucketName'
